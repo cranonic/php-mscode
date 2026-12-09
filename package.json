@@ -1,0 +1,12 @@
+{
+  "name": "mscode-php",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full PHP Language Server plugin for Mono Studio (Intelephense, Phpactor, Custom)",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "msce build",
+    "package": "msce package",
+    "typecheck": "tsc --noEmit"
+  }
+}

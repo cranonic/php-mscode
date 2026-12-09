@@ -1,0 +1,269 @@
+{
+  "id": "language-support.php",
+  "name": "PHP",
+  "publisher": "Dev. Sourav Chand",
+  "version": "1.0.0",
+  "description": "Full PHP Language Server support for Mono Studio",
+  "category": "Language Support",
+  "tags": ["php", "lsp", "intelephense", "phpactor", "laravel", "composer", "language-server"],
+  "icon": "php.png",
+  "iconColor": "#777bb4",
+  "iconLetter": "P",
+  "source": "src/main.ts",
+  "main": "dist/main.js",
+  "l10n": "l10n",
+  "readme": "README.md",
+  "activates": ["onLanguage:php", "onCommand:php.*"],
+  "contributes": {
+    "snippets": [
+      {
+        "language": "php",
+        "path": "./snippets/php.json"
+      }
+    ],
+    "commands": [
+      {
+        "id": "php.installServer",
+        "title": "%command.installServer%",
+        "category": "PHP",
+        "icon": "cloud-download"
+      },
+      {
+        "id": "php.startServer",
+        "title": "Start PHP Language Server",
+        "category": "PHP",
+        "icon": "play"
+      },
+      {
+        "id": "php.stopServer",
+        "title": "Stop PHP Language Server",
+        "category": "PHP",
+        "icon": "debug-stop"
+      },
+      {
+        "id": "php.restartServer",
+        "title": "%command.restartServer%",
+        "category": "PHP",
+        "icon": "refresh"
+      },
+      {
+        "id": "php.switchServer",
+        "title": "%command.switchServer%",
+        "category": "PHP",
+        "icon": "server"
+      },
+      {
+        "id": "php.runFile",
+        "title": "%command.runFile%",
+        "category": "PHP",
+        "icon": "play"
+      },
+      {
+        "id": "php.startBuiltInServer",
+        "title": "%command.startBuiltInServer%",
+        "category": "PHP",
+        "icon": "globe"
+      },
+      {
+        "id": "php.stopBuiltInServer",
+        "title": "%command.stopBuiltInServer%",
+        "category": "PHP",
+        "icon": "debug-stop"
+      },
+      {
+        "id": "php.composerInstall",
+        "title": "%command.composerInstall%",
+        "category": "PHP",
+        "icon": "package"
+      },
+      {
+        "id": "php.composerDumpAutoload",
+        "title": "%command.composerDumpAutoload%",
+        "category": "PHP",
+        "icon": "sync"
+      },
+      {
+        "id": "php.showOutput",
+        "title": "%command.showOutput%",
+        "category": "PHP",
+        "icon": "output"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "id": "php-run-preview",
+          "label": "%command.runFile%",
+          "icon": "play",
+          "order": 15,
+          "when": "activeTabExt == '.php'",
+          "command": "php.runFile",
+          "children": [
+            {
+              "id": "php-run-cli",
+              "label": "%command.runFile%",
+              "icon": "terminal",
+              "order": 1,
+              "command": "php.runFile"
+            },
+            {
+              "id": "php-serve-browser",
+              "label": "%command.startBuiltInServer%",
+              "icon": "globe",
+              "order": 2,
+              "command": "php.startBuiltInServer"
+            }
+          ]
+        }
+      ]
+    },
+    "configuration": {
+      "php.server": {
+        "title": "PHP Language Server",
+        "type": "select",
+        "default": "intelephense",
+        "enum": ["intelephense", "phpactor", "custom"],
+        "enumDescriptions": [
+          "Intelephense (installed on demand via npm; proprietary license; best PHP & Laravel completions).",
+          "Phpactor (MIT open source, pure PHP language server with refactoring & call hierarchy).",
+          "Custom language server command configured via php.customServer.command."
+        ],
+        "description": "%config.server%"
+      },
+      "php.executablePath": {
+        "title": "PHP Executable Path",
+        "type": "string",
+        "default": "php",
+        "description": "%config.executablePath%"
+      },
+      "php.version": {
+        "title": "Target PHP Version",
+        "type": "select",
+        "default": "8.3",
+        "enum": ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4"],
+        "description": "%config.version%"
+      },
+      "php.intelephense.licenceKey": {
+        "title": "Intelephense Licence Key",
+        "type": "string",
+        "default": "",
+        "description": "%config.licenceKey%"
+      },
+      "php.intelephense.stubs": {
+        "title": "Intelephense Core Stubs",
+        "type": "array",
+        "default": [
+          "apache", "bcmath", "Core", "ctype", "curl", "date", "dom", "fileinfo",
+          "filter", "gd", "hash", "iconv", "intl", "json", "libxml", "mbstring",
+          "mysqli", "openssl", "pcre", "PDO", "pdo_mysql", "pdo_sqlite", "Phar",
+          "Reflection", "session", "SimpleXML", "SPL", "sqlite3", "standard",
+          "tokenizer", "xml", "xmlreader", "xmlwriter", "zip", "zlib"
+        ],
+        "description": "%config.stubs%"
+      },
+      "php.intelephense.files.maxSize": {
+        "title": "Max Indexed File Size (bytes)",
+        "type": "number",
+        "default": 5000000,
+        "minimum": 100000,
+        "maximum": 50000000,
+        "description": "%config.maxSize%"
+      },
+      "php.intelephense.exclude": {
+        "title": "Excluded Glob Patterns",
+        "type": "array",
+        "default": ["**/.git/**", "**/node_modules/**", "**/vendor/**/{Tests,tests}/**"],
+        "description": "%config.exclude%"
+      },
+      "php.diagnostics.enable": {
+        "title": "Enable PHP Diagnostics",
+        "type": "boolean",
+        "default": true,
+        "description": "%config.diagnosticsEnable%"
+      },
+      "php.diagnostics.run": {
+        "title": "Diagnostics Trigger",
+        "type": "select",
+        "default": "onType",
+        "enum": ["onType", "onSave"],
+        "description": "%config.diagnosticsRun%"
+      },
+      "php.completion.insertUseDeclaration": {
+        "title": "Auto-Insert Use Declarations",
+        "type": "boolean",
+        "default": true,
+        "description": "%config.insertUseDeclaration%"
+      },
+      "php.completion.fullyQualifyGlobalConstantsAndFunctions": {
+        "title": "Fully Qualify Global Constants & Functions",
+        "type": "boolean",
+        "default": false,
+        "description": "%config.fullyQualify%"
+      },
+      "php.suggest.basic": {
+        "title": "Basic PHP Suggestions",
+        "type": "boolean",
+        "default": true,
+        "description": "%config.suggestBasic%"
+      },
+      "php.inlayHints.parameterNames": {
+        "title": "Inlay Hints: Parameter Names",
+        "type": "boolean",
+        "default": true,
+        "description": "Show parameter name hints on function and method calls."
+      },
+      "php.inlayHints.returnTypes": {
+        "title": "Inlay Hints: Return Types",
+        "type": "boolean",
+        "default": false,
+        "description": "Show inferred return type hints."
+      },
+      "php.trace.server": {
+        "title": "LSP Trace Level",
+        "type": "select",
+        "default": "off",
+        "enum": ["off", "messages", "verbose"],
+        "description": "%config.traceServer%"
+      },
+      "php.server.autoRestart": {
+        "title": "Auto-Restart Server on Crash",
+        "type": "boolean",
+        "default": true,
+        "description": "%config.autoRestart%"
+      },
+      "php.composer.path": {
+        "title": "Composer Executable Path",
+        "type": "string",
+        "default": "composer",
+        "description": "%config.composerPath%"
+      },
+      "php.format.provider": {
+        "title": "PHP Format Provider",
+        "type": "select",
+        "default": "none",
+        "enum": ["none", "prettier", "php-cs-fixer"],
+        "description": "%config.formatProvider%"
+      },
+      "php.builtInServer.port": {
+        "title": "Built-in PHP Server Port",
+        "type": "number",
+        "default": 8000,
+        "minimum": 1024,
+        "maximum": 65535,
+        "description": "Port used by `php -S 127.0.0.1:<port>` quick preview server."
+      },
+      "php.customServer.command": {
+        "title": "Custom LSP Server Command",
+        "type": "string",
+        "default": "",
+        "description": "Executable command used when php.server is set to custom."
+      },
+      "php.customServer.args": {
+        "title": "Custom LSP Server Arguments",
+        "type": "array",
+        "default": ["--stdio"],
+        "description": "CLI arguments passed to the custom PHP language server."
+      }
+    }
+  }
+}
