@@ -1,9 +1,8 @@
 {
   "id": "language-support.php",
-  "name": "PHP",
-  "publisher": "Dev. Sourav Chand",
+  "name": "%displayName%",
   "version": "1.0.0",
-  "description": "Full PHP Language Server support for Mono Studio",
+  "description": "%description%",
   "category": "Language Support",
   "tags": ["php", "lsp", "intelephense", "phpactor", "laravel", "composer", "language-server"],
   "icon": "php.png",

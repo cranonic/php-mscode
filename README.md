@@ -1,4 +1,4 @@
-# PHP Language Server (`cranonic.mscode-php`)
+# PHP Language Server
 
 Full PHP Language Server support for Mono Studio via the built-in LSP layer.
 
