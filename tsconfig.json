@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "../../msce/shared/types/index.d.ts"]
+  "include": ["src", "../../sdk/msce/shared/types/index.d.ts"]
 }

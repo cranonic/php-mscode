@@ -2,11 +2,16 @@
 // Pure, unit-testable configuration & command builders for mscode-php.
 
 import type { LspServerConfig } from '@mscode/api';
+import { PHP_WORKER_CODE } from './workerEntry';
 
 export type PhpServerProvider = 'intelephense' | 'phpactor' | 'custom';
+export type PhpServerMode = 'terminal' | 'web-worker';
 
 export interface PhpSettingsSnapshot {
+  lspEnabled: boolean;
+  statusBarEnabled: boolean;
   server: PhpServerProvider;
+  serverMode: PhpServerMode;
   executablePath: string;
   version: string;
   licenceKey: string;
@@ -37,13 +42,69 @@ export const DEFAULT_PHP_STUBS = [
   'tokenizer', 'xml', 'xmlreader', 'xmlwriter', 'zip', 'zlib',
 ];
 
+const PHP_RESOLVE_PREFIX =
+  'PHP_PREFIX="$PREFIX"; ' +
+  'if [ -z "$PHP_PREFIX" ] || [ "$PHP_PREFIX" = "null" ]; then ' +
+    'NPM_PFX="$(npm prefix -g 2>/dev/null || echo /usr/local)"; ' +
+    'if [ -w "$NPM_PFX" ] || [ -w "$NPM_PFX/lib" ] || [ -w /usr/local ]; then PHP_PREFIX="$NPM_PFX"; ' +
+    'else PHP_PREFIX="${HOME:-/tmp}/.local"; fi; ' +
+  'fi; ';
+
+export const INTELEPHENSE_CHECK_CMD =
+  'command -v intelephense >/dev/null 2>&1 || ' +
+  'test -f /usr/local/lib/node_modules/intelephense/lib/intelephense.js || ' +
+  'test -f /usr/lib/node_modules/intelephense/lib/intelephense.js || ' +
+  '(test -n "$HOME" && (test -x "$HOME/.local/bin/intelephense" || test -f "$HOME/.local/lib/node_modules/intelephense/lib/intelephense.js")) || ' +
+  '( [ -n "$PREFIX" ] && [ "$PREFIX" != "null" ] && (test -x "$PREFIX/bin/intelephense" || test -f "$PREFIX/lib/node_modules/intelephense/lib/intelephense.js") )';
+
+export const INTELEPHENSE_POST_INSTALL_CMD =
+  PHP_RESOLVE_PREFIX +
+  'echo "[PHP-ext] Installing intelephense into $PHP_PREFIX…"; ' +
+  'mkdir -p "$PHP_PREFIX/lib" "$PHP_PREFIX/bin" 2>/dev/null || true; ' +
+  'if ! command -v intelephense >/dev/null 2>&1 && ' +
+     '[ ! -f "/usr/local/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "/usr/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "$HOME/.local/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "$PHP_PREFIX/lib/node_modules/intelephense/lib/intelephense.js" ]; then ' +
+    'npm install -g --prefix "$PHP_PREFIX" --ignore-scripts intelephense || exit 1; ' +
+  'fi; ' +
+  'if ! command -v intelephense >/dev/null 2>&1 && ' +
+     '[ ! -f "$PHP_PREFIX/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "$HOME/.local/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "/usr/local/lib/node_modules/intelephense/lib/intelephense.js" ] && ' +
+     '[ ! -f "/usr/lib/node_modules/intelephense/lib/intelephense.js" ]; then ' +
+    'echo "[PHP-ext] intelephense missing after install" >&2; exit 1; ' +
+  'fi';
+
+export const INTELEPHENSE_SERVER_CMD =
+  'sh -c \'JS=""; ' +
+  'for D in "$PREFIX" /usr/local /usr "$HOME/.local" "$(npm prefix -g 2>/dev/null)"; do ' +
+    'if [ -n "$D" ] && [ "$D" != "null" ] && [ -f "$D/lib/node_modules/intelephense/lib/intelephense.js" ]; then ' +
+      'JS="$D/lib/node_modules/intelephense/lib/intelephense.js"; break; ' +
+    'fi; ' +
+  'done; ' +
+  'if [ -n "$JS" ]; then ' +
+    'NODE_BIN="${PREFIX:-}/bin/node"; ' +
+    '[ -f "$NODE_BIN" ] || NODE_BIN="$(command -v node 2>/dev/null || echo node)"; ' +
+    'if [ -n "$MSCODE_LINKER" ] && [ -x "$MSCODE_LINKER" ] && [ -f "$NODE_BIN" ]; then ' +
+      'exec "$MSCODE_LINKER" "$NODE_BIN" "$JS" --stdio; ' +
+    'fi; ' +
+    'exec "$NODE_BIN" "$JS" --stdio; ' +
+  'fi; ' +
+  'exec intelephense --stdio\'';
+
 export function normalizePhpSettings(raw: Record<string, unknown>): PhpSettingsSnapshot {
   const srv = String(raw['php.server'] ?? 'intelephense');
   const server: PhpServerProvider =
     srv === 'phpactor' || srv === 'custom' ? srv : 'intelephense';
+  const serverMode: PhpServerMode =
+    raw['php.server.mode'] === 'web-worker' ? 'web-worker' : 'terminal';
   const port = Number(raw['php.builtInServer.port'] ?? 8000);
   return {
+    lspEnabled: raw['lsp.php.enabled'] !== false,
+    statusBarEnabled: raw['php.statusBar.enabled'] !== false,
     server,
+    serverMode,
     executablePath: String(raw['php.executablePath'] || 'php'),
     version: String(raw['php.version'] || '8.3'),
     licenceKey: String(raw['php.intelephense.licenceKey'] || ''),
@@ -126,14 +187,18 @@ export function buildPhpInitializationOptions(snap: PhpSettingsSnapshot): Record
 function resolvePhpBinaryExpr(phpBin: string): string {
   const trimmed = String(phpBin || 'php').trim() || 'php';
   if (trimmed === 'php') {
-    return '"$(command -v php || command -v php83 || echo php)"';
+    return '"$(command -v php || command -v php83 || command -v php84 || echo php)"';
   }
   return shellQuote(trimmed);
 }
 
 function resolvePhpLspOptions(settings: Record<string, unknown>): Record<string, unknown> {
-  const init = buildPhpInitializationOptions(normalizePhpSettings(settings));
+  const snap = normalizePhpSettings(settings);
+  const init = buildPhpInitializationOptions(snap);
   return {
+    hover: snap.lspEnabled && snap.suggestBasic,
+    completion: snap.lspEnabled && snap.suggestBasic,
+    linting: snap.lspEnabled && snap.diagnosticsEnable,
     initializationOptions: init,
     intelephense: init,
     ...init,
@@ -141,12 +206,20 @@ function resolvePhpLspOptions(settings: Record<string, unknown>): Record<string,
 }
 
 export function buildPhpLspServerConfig(snap: PhpSettingsSnapshot): LspServerConfig {
+  const baseWorkerFields = {
+    workerCode: PHP_WORKER_CODE,
+    serverModeSetting: 'php.server.mode',
+    defaultMode: 'terminal' as const,
+  };
+
   if (snap.server === 'phpactor') {
     const phpExpr = resolvePhpBinaryExpr(snap.executablePath);
     return {
+      ...baseWorkerFields,
       packages: ['php', 'composer', 'curl'],
       prootPackages: [
         'php83',
+        'php83-cli',
         'php83-phar',
         'php83-mbstring',
         'php83-xml',
@@ -165,7 +238,6 @@ export function buildPhpLspServerConfig(snap: PhpSettingsSnapshot): LspServerCon
       ],
       checkCmd: 'command -v phpactor >/dev/null 2>&1 || test -x "$HOME/.local/bin/phpactor.phar"',
       serverCmd: `${phpExpr} "$HOME/.local/bin/phpactor.phar" language-server`,
-      defaultMode: 'terminal',
       installPrompt: {
         title: 'Install PHP Language Server',
         message: 'Phpactor is not installed yet. Install it now for PHP completions and diagnostics?',
@@ -180,23 +252,23 @@ export function buildPhpLspServerConfig(snap: PhpSettingsSnapshot): LspServerCon
   if (snap.server === 'custom' && snap.customCommand) {
     const args = snap.customArgs.map((a) => shellQuote(a)).join(' ');
     return {
+      ...baseWorkerFields,
       packages: ['php'],
       prootPackages: ['php83', 'php83-cli'],
       checkCmd: `command -v ${shellQuote(snap.customCommand)}`,
       serverCmd: `${shellQuote(snap.customCommand)}${args ? ' ' + args : ''}`,
-      defaultMode: 'terminal',
       resolveOptions: resolvePhpLspOptions,
     };
   }
 
   // Default: Intelephense (installed on demand via npm, NEVER bundled in extension)
   return {
-    packages: ['php', 'nodejs-lts'],
-    prootPackages: ['php83', 'php83-xml', 'php83-mbstring', 'php83-curl', 'nodejs', 'npm', 'ca-certificates'],
-    postInstall: ['npm install -g intelephense'],
-    checkCmd: 'command -v intelephense >/dev/null 2>&1',
-    serverCmd: 'intelephense --stdio',
-    defaultMode: 'terminal',
+    ...baseWorkerFields,
+    packages: ['php', 'nodejs', 'npm'],
+    prootPackages: ['php83', 'php83-cli', 'php83-xml', 'php83-mbstring', 'php83-curl', 'nodejs', 'npm', 'ca-certificates'],
+    postInstall: [INTELEPHENSE_POST_INSTALL_CMD],
+    checkCmd: INTELEPHENSE_CHECK_CMD,
+    serverCmd: INTELEPHENSE_SERVER_CMD,
     installPrompt: {
       title: 'Install Recommended PHP Server',
       message: 'Install Intelephense (recommended) for PHP completions, error checking & navigation?',

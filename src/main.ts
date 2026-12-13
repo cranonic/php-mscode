@@ -1,8 +1,18 @@
 // packages/external/php/src/main.ts
 // Entry point for mscode-php — full PHP Language Server plugin via Mono Studio's LSP API.
 
-import mscode, { type Disposable, type ExtensionContext } from '@mscode/api';
 import {
+  window,
+  lsp,
+  commands,
+  workspace,
+  l10n,
+  tasks,
+  type Disposable,
+  type ExtensionContext,
+} from '@mscode/api';
+import {
+  INTELEPHENSE_POST_INSTALL_CMD,
   buildPhpBuiltInServerCommand,
   buildPhpLspServerConfig,
   buildPhpRunCommand,
@@ -12,15 +22,20 @@ import {
   type PhpSettingsSnapshot,
 } from './serverConfig';
 
+const PHP_LANGS = ['php'];
+const PHP_FILE_RE = /\.(php|phtml|php[345s]?)$/i;
+
 let lspDisposable: Disposable | null = null;
-let lastRegisteredSignature = '';
 let builtInServerTask: { terminate: () => void } | null = null;
 let builtInServerPort: number | null = null;
 
 function readPhpSettings(): PhpSettingsSnapshot {
-  const cfg = mscode.workspace.getConfiguration('php');
+  const phpCfg = workspace.getConfiguration?.('php', 'php');
+  const lspCfg = workspace.getConfiguration?.('lsp', 'php');
   const keys = [
+    'php.statusBar.enabled',
     'php.server',
+    'php.server.mode',
     'php.executablePath',
     'php.version',
     'php.intelephense.licenceKey',
@@ -42,90 +57,238 @@ function readPhpSettings(): PhpSettingsSnapshot {
     'php.customServer.command',
     'php.customServer.args',
   ];
-  const raw: Record<string, unknown> = {};
+  const lspEnabledVal: unknown = lspCfg?.get?.('php.enabled', true);
+  const raw: Record<string, unknown> = {
+    'lsp.php.enabled': lspEnabledVal !== false,
+  };
   for (const k of keys) {
-    raw[k] = cfg.get(k.replace(/^php\./, ''));
+    raw[k] = phpCfg?.get?.(k.replace(/^php\./, ''));
   }
   return normalizePhpSettings(raw);
 }
 
+function getPhpEngineSettingsSig(snap: PhpSettingsSnapshot): string {
+  return JSON.stringify({
+    lspEnabled: snap.lspEnabled,
+    server: snap.server,
+    serverMode: snap.serverMode,
+    executablePath: snap.executablePath,
+    version: snap.version,
+    licenceKey: snap.licenceKey,
+    stubs: snap.stubs,
+    maxSize: snap.maxSize,
+    exclude: snap.exclude,
+    diagnosticsEnable: snap.diagnosticsEnable,
+    diagnosticsRun: snap.diagnosticsRun,
+    insertUseDeclaration: snap.insertUseDeclaration,
+    fullyQualifyGlobal: snap.fullyQualifyGlobal,
+    suggestBasic: snap.suggestBasic,
+    inlayParameterNames: snap.inlayParameterNames,
+    inlayReturnTypes: snap.inlayReturnTypes,
+    traceServer: snap.traceServer,
+    autoRestart: snap.autoRestart,
+    formatProvider: snap.formatProvider,
+    customCommand: snap.customCommand,
+    customArgs: snap.customArgs,
+  });
+}
+
 export async function activate(context: ExtensionContext): Promise<void> {
-  const output = mscode.window.createOutputChannel('PHP Language Server');
-  const statusBar = mscode.window.statusBar.registerItem({
+  const output = window.createOutputChannel('PHP Language Server');
+
+  let lastState: { languageId: string; state: string; mode?: string; detail?: string } = {
+    languageId: 'php',
+    state: 'ready',
+    detail: '',
+  };
+  let activeEventIsPhp = false;
+  let manuallyStopped = false;
+  let pendingConfigRefresh = false;
+  let suppressConfigRestart = false;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastEngineSig = getPhpEngineSettingsSig(readPhpSettings());
+
+  const isPhpTabActive = (tabOverride?: any, hasTabOverride = false): boolean => {
+    if (hasTabOverride && !tabOverride) return false;
+    const tab = tabOverride ?? window.activeTab;
+    if (tab && tab.type && tab.type !== 'code') return false;
+    const ed = window.activeTextEditor;
+    const docLang = ed?.document?.languageId;
+    const tabLang = tab?.languageId;
+    if (docLang === 'php' || tabLang === 'php') return true;
+    const docPath = String(ed?.document?.fsPath || ed?.document?.fileName || ed?.document?.uri || '');
+    const tabPath = String(tab?.filePath || tab?.path || tab?.title || '');
+    if (PHP_FILE_RE.test(docPath) || PHP_FILE_RE.test(tabPath)) return true;
+    return activeEventIsPhp && !docLang && !tabLang && !docPath && !tabPath;
+  };
+
+  const registerPhpLsp = (force = false): void => {
+    const snap = readPhpSettings();
+    const config = buildPhpLspServerConfig(snap);
+    if (force && lspDisposable) {
+      try { lspDisposable.dispose(); } catch { /* ignore */ }
+      lspDisposable = null;
+    }
+    if (!lspDisposable || force) {
+      output.appendLine(`[PHP LSP] Registering ${snap.server} (${snap.serverMode}): ${config.serverCmd}`);
+      lspDisposable = lsp.registerServer(PHP_LANGS, config);
+    } else {
+      lspDisposable = lsp.registerServer(PHP_LANGS, config);
+    }
+  };
+
+  registerPhpLsp(true);
+
+  const statusBar = window.statusBar?.registerItem?.({
     id: 'php-lsp-status',
     alignment: 'right',
     priority: 90,
     icon: 'code',
-    label: 'PHP',
-    when: "activeTabType == 'code' && editorLangId == 'php'",
-    tooltip: mscode.l10n.t('PHP Language Server Controls'),
+    label: `{PHP:${readPhpSettings().server}}`,
+    when: "activeTabType == 'code'",
+    hidden: !readPhpSettings().statusBarEnabled || !isPhpTabActive(),
+    tooltip: l10n.t('PHP Language Server Controls'),
     onClick: () => {
-      void mscode.commands.executeCommand('php.switchServer');
+      void commands.executeCommand('php.lspActions');
     },
   });
+  if (statusBar) context.subscriptions.push(statusBar);
 
-  const updateStatus = (label: string, options?: { icon?: string; spin?: boolean; color?: string }) => {
+  function renderStatus(
+    detail: { state?: string; mode?: string; detail?: string },
+    tabOverride?: any,
+    hasTabOverride = false,
+  ): void {
+    if (!statusBar?.update) return;
     const snap = readPhpSettings();
-    statusBar.update({
-      label: `PHP (${snap.server}) · ${label}`,
-      icon: options?.icon ?? 'code',
-      spin: options?.spin ?? false,
-      color: options?.color,
-    });
+    const visible = snap.statusBarEnabled && isPhpTabActive(tabOverride, hasTabOverride);
+    if (!visible) {
+      statusBar.update({ hidden: true });
+      return;
+    }
+    const state = detail?.state || 'ready';
+    if (state === 'starting') {
+      statusBar.update({
+        hidden: false,
+        label: `{PHP} ${l10n.t('Starting…')}`,
+        icon: 'sync',
+        spin: true,
+        color: undefined,
+        tooltip: l10n.t('PHP LSP: Starting…'),
+      });
+    } else if (state === 'stopped') {
+      statusBar.update({
+        hidden: false,
+        label: `{PHP} ${l10n.t('Off')}`,
+        icon: 'debug-stop',
+        spin: false,
+        color: undefined,
+        tooltip: l10n.t('PHP LSP: Stopped'),
+      });
+    } else if (state === 'error') {
+      statusBar.update({
+        hidden: false,
+        label: `{PHP} ${l10n.t('Error')}`,
+        icon: 'error',
+        spin: false,
+        color: 'var(--ms-error, #f14c4c)',
+        tooltip: detail?.detail || l10n.t('PHP LSP: Error'),
+      });
+    } else {
+      statusBar.update({
+        hidden: false,
+        label: `{PHP:${snap.server}}`,
+        icon: 'code',
+        spin: false,
+        color: undefined,
+        tooltip: `PHP Language Server (${snap.server}, ${snap.serverMode}) — Click for controls`,
+      });
+    }
+  }
+
+  const dispatchPhpRestart = (extraDetail: Record<string, unknown> = {}) => {
+    registerPhpLsp(true);
+    try {
+      globalThis.window?.dispatchEvent?.(
+        new CustomEvent('ms-lsp-restart', { detail: { langs: PHP_LANGS, ...extraDetail } }),
+      );
+    } catch { /* ignore */ }
   };
 
-  const registerPhpLsp = (force = false): boolean => {
-    const snap = readPhpSettings();
-    const config = buildPhpLspServerConfig(snap);
-    const signature = JSON.stringify({
-      server: snap.server,
-      executablePath: snap.executablePath,
-      customCommand: snap.customCommand,
-      customArgs: snap.customArgs,
-      serverCmd: config.serverCmd,
-    });
-
-    if (!force && lspDisposable && signature === lastRegisteredSignature) {
-      return false;
+  const triggerPhpServerRefresh = (delayMs = 120) => {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
     }
-
-    if (lspDisposable) {
-      lspDisposable.dispose();
-      lspDisposable = null;
-    }
-
-    output.appendLine(`[PHP LSP] Registering ${snap.server}: ${config.serverCmd}`);
-    lspDisposable = mscode.lsp.registerServer(['php'], config);
-    lastRegisteredSignature = signature;
-    updateStatus(mscode.l10n.t('Ready'));
-    return true;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      const snap = readPhpSettings();
+      if (!snap.lspEnabled || manuallyStopped) return;
+      registerPhpLsp(true);
+      const shouldRestartNow = isPhpTabActive() || lastState.languageId === 'php';
+      if (shouldRestartNow) {
+        pendingConfigRefresh = true;
+        if (isPhpTabActive()) renderStatus({ state: 'starting' });
+        try {
+          globalThis.window?.dispatchEvent?.(
+            new CustomEvent('ms-lsp-restart', { detail: { langs: PHP_LANGS } }),
+          );
+        } catch { /* ignore */ }
+      } else {
+        pendingConfigRefresh = true;
+      }
+    }, delayMs);
   };
-
-  registerPhpLsp();
 
   const onLspStatusChanged = (ev: Event) => {
     const detail = (ev as CustomEvent)?.detail;
-    if (!detail || detail.languageId !== 'php') return;
-    if (detail.state === 'starting') {
-      updateStatus(mscode.l10n.t('Starting…'), { icon: 'sync', spin: true });
-    } else if (detail.state === 'stopped') {
-      updateStatus(mscode.l10n.t('Off'), { icon: 'debug-stop', spin: false });
-    } else if (detail.state === 'error') {
-      updateStatus(mscode.l10n.t('Error'), { icon: 'error', spin: false, color: 'var(--ms-error, #f14c4c)' });
-    } else {
-      updateStatus(mscode.l10n.t('Ready'), { icon: 'code', spin: false });
+    if (!detail) return;
+    if (detail.languageId !== 'php') {
+      activeEventIsPhp = false;
+      renderStatus(lastState);
+      return;
     }
+    activeEventIsPhp = true;
+    lastState = detail;
+
+    if (detail.state === 'starting') {
+      manuallyStopped = false;
+      pendingConfigRefresh = false;
+    } else if (detail.state === 'stopped') {
+      if (readPhpSettings().lspEnabled) manuallyStopped = true;
+    } else if (detail.state === 'ready') {
+      manuallyStopped = false;
+      if (pendingConfigRefresh && detail.mode !== 'web-worker') {
+        pendingConfigRefresh = false;
+        setTimeout(() => dispatchPhpRestart(), 20);
+      } else {
+        pendingConfigRefresh = false;
+      }
+    }
+
+    renderStatus(detail);
   };
 
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('ms-lsp-status-changed', onLspStatusChanged);
+  if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.addEventListener === 'function') {
+    globalThis.window.addEventListener('ms-lsp-status-changed', onLspStatusChanged);
     context.subscriptions.push({
-      dispose: () => window.removeEventListener('ms-lsp-status-changed', onLspStatusChanged),
+      dispose: () => globalThis.window.removeEventListener('ms-lsp-status-changed', onLspStatusChanged),
     });
   }
 
+  const tabSub = window.onDidChangeActiveTab?.((tab) => {
+    activeEventIsPhp = false;
+    renderStatus(lastState, tab, true);
+  });
+  if (tabSub && typeof tabSub.dispose === 'function') context.subscriptions.push(tabSub);
+
+  const editorSub = window.onDidChangeActiveTextEditor?.(() => {
+    renderStatus(lastState);
+  });
+  if (editorSub && typeof editorSub.dispose === 'function') context.subscriptions.push(editorSub);
+
   // Register built-in PHP server URL resolver for Mono Browser when running
-  const browserProvider = mscode.window.browser?.registerFileServerProvider?.({
+  const browserProvider = window.browser?.registerFileServerProvider?.({
     id: 'php-builtin-server',
     priority: 40,
     resolveUrl: (filePath, workspacePath) => {
@@ -140,78 +303,206 @@ export async function activate(context: ExtensionContext): Promise<void> {
   });
   if (browserProvider) context.subscriptions.push(browserProvider);
 
+  const openLspControls = async () => {
+    const snap = readPhpSettings();
+    const picked = await window.showQuickPick?.(
+      [
+        {
+          id: 'restart',
+          label: 'Restart PHP Server',
+          leftIcon: 'refresh',
+          description: `${snap.server} (${snap.serverMode})`,
+        },
+        {
+          id: 'start',
+          label: 'Start PHP Server',
+          leftIcon: 'play',
+          description: 'Start or resume PHP language server',
+        },
+        {
+          id: 'stop',
+          label: 'Stop PHP Server',
+          leftIcon: 'debug-stop',
+          description: 'Stop active PHP language server',
+        },
+        {
+          id: 'switchServer',
+          label: 'Switch PHP Server Backend',
+          leftIcon: 'server',
+          description: `Current: ${snap.server} (intelephense / phpactor / custom)`,
+        },
+        {
+          id: 'switchMode',
+          label: 'Switch Server Mode',
+          leftIcon: 'arrow-swap',
+          description: snap.serverMode === 'terminal' ? 'Switch to Web Worker' : 'Switch to Terminal',
+        },
+        {
+          id: 'install',
+          label: 'Install / Reinstall PHP Server',
+          leftIcon: 'cloud-download',
+          description: `Install ${snap.server} language server dependencies`,
+        },
+        {
+          id: 'runFile',
+          label: 'Run Active PHP File',
+          leftIcon: 'terminal',
+          description: 'Execute current PHP script in terminal',
+        },
+        {
+          id: 'builtInServer',
+          label: builtInServerPort ? 'Restart PHP Built-in Server' : 'Start PHP Built-in Server',
+          leftIcon: 'globe',
+          description: `Serve workspace via php -S on port ${snap.builtInServerPort}`,
+        },
+        {
+          id: 'output',
+          label: 'Show PHP Output',
+          leftIcon: 'output',
+          description: 'Open PHP Language Server logs',
+        },
+      ],
+      { placeHolder: l10n.t('PHP Language Server Controls') },
+    );
+    if (!picked) return;
+    const cmdMap: Record<string, string> = {
+      restart: 'php.restartServer',
+      start: 'php.startServer',
+      stop: 'php.stopServer',
+      switchServer: 'php.switchServer',
+      switchMode: 'php.selectServerMode',
+      install: 'php.installServer',
+      runFile: 'php.runFile',
+      builtInServer: 'php.startBuiltInServer',
+      output: 'php.showOutput',
+    };
+    const targetCmd = cmdMap[picked.id];
+    if (targetCmd) {
+      await commands.executeCommand(targetCmd);
+    }
+  };
+
   // ── Commands ─────────────────────────────────────────────────────
   context.subscriptions.push(
-    mscode.commands.registerCommand('php.showOutput', () => {
+    {
+      dispose: () => {
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
+      },
+    },
+
+    commands.registerCommand('php.showOutput', () => {
       output.show();
     }),
 
-    mscode.commands.registerCommand('php.startServer', async () => {
-      updateStatus(mscode.l10n.t('Starting…'), { icon: 'sync', spin: true });
-      registerPhpLsp();
-      await mscode.lsp.startServer('php');
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('ms-lsp-start', { detail: { langs: ['php'] } }));
-      }
-      updateStatus(mscode.l10n.t('Ready'));
-      mscode.window.toast.success(mscode.l10n.t('PHP Language Server started.'));
+    commands.registerCommand('php.lspActions', async () => {
+      await openLspControls();
     }),
 
-    mscode.commands.registerCommand('php.stopServer', () => {
+    commands.registerCommand('php.startServer', async () => {
+      manuallyStopped = false;
+      pendingConfigRefresh = false;
+      renderStatus({ state: 'starting' });
+      registerPhpLsp(true);
       try {
-        mscode.lsp.stopServer('php');
+        await lsp.startServer('php');
+      } catch (err) {
+        output.appendLine(`[PHP LSP] startServer notice: ${String(err)}`);
+      }
+      try {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ms-lsp-start', { detail: { langs: PHP_LANGS } }));
+      } catch { /* ignore */ }
+      window.showInformationMessage(l10n.t('PHP LSP: Starting…'));
+    }),
+
+    commands.registerCommand('php.stopServer', () => {
+      manuallyStopped = true;
+      pendingConfigRefresh = false;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      try {
+        lsp.stopServer?.('php');
       } catch (err) {
         output.appendLine(`[PHP LSP] Stop warning: ${String(err)}`);
       }
-      if (typeof window !== 'undefined') {
-        try {
-          window.dispatchEvent(new CustomEvent('ms-lsp-stop', { detail: { langs: ['php'] } }));
-        } catch { /* ignore */ }
-      }
-      updateStatus(mscode.l10n.t('Off'), { icon: 'debug-stop', spin: false });
-      mscode.window.toast.info(mscode.l10n.t('PHP Language Server stopped.'));
+      try {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ms-lsp-stop', { detail: { langs: PHP_LANGS } }));
+      } catch { /* ignore */ }
+      lastState = { languageId: 'php', state: 'stopped' };
+      renderStatus(lastState);
+      window.toast?.info?.(l10n.t('PHP LSP: Stopped'));
     }),
 
-    mscode.commands.registerCommand('php.restartServer', async () => {
-      updateStatus(mscode.l10n.t('Starting…'), { icon: 'sync', spin: true });
-      mscode.lsp.stopServer('php');
-      registerPhpLsp(true);
-      await mscode.lsp.startServer('php');
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('ms-lsp-restart', { detail: { langs: ['php'] } }));
+    commands.registerCommand('php.restartServer', async () => {
+      manuallyStopped = false;
+      pendingConfigRefresh = false;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
       }
-      updateStatus(mscode.l10n.t('Ready'));
-      mscode.window.toast.success(mscode.l10n.t('PHP Language Server restarted.'));
+      renderStatus({ state: 'starting' });
+      try {
+        lsp.stopServer?.('php');
+        lsp.unregisterServer?.(PHP_LANGS);
+      } catch { /* ignore */ }
+      dispatchPhpRestart();
+      window.toast?.success?.(l10n.t('PHP Language Server restarted.'));
     }),
 
-    mscode.commands.registerCommand('php.installServer', async () => {
+    commands.registerCommand('php.selectServerMode', async () => {
+      const phpCfg = workspace.getConfiguration?.('php');
+      const current = readPhpSettings().serverMode;
+      const next = current === 'terminal' ? 'web-worker' : 'terminal';
+      suppressConfigRestart = true;
+      try {
+        await phpCfg?.update?.('server.mode', next);
+      } finally {
+        suppressConfigRestart = false;
+      }
+      lastEngineSig = getPhpEngineSettingsSig(readPhpSettings());
+      manuallyStopped = false;
+      pendingConfigRefresh = false;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      renderStatus({ state: 'starting' });
+      dispatchPhpRestart({ mode: next });
+      window.showInformationMessage?.(`PHP LSP mode switched to ${next}.`);
+    }),
+
+    commands.registerCommand('php.installServer', async () => {
       const snap = readPhpSettings();
       const licenseNotice =
         snap.server === 'intelephense'
-          ? mscode.l10n.t(
+          ? l10n.t(
               'Intelephense is proprietary software installed directly from npm on demand (not bundled). Continue installing intelephense?',
             )
-          : mscode.l10n.t(
+          : l10n.t(
               'Phpactor is MIT-licensed open-source software running on PHP. Continue installing phpactor?',
             );
-      const installLabel = mscode.l10n.t('Install');
-      const choice = await mscode.window.showModalDialog({
-        title: mscode.l10n.t('Install PHP Language Server'),
+      const installLabel = l10n.t('Install');
+      const choice = await window.showModalDialog({
+        title: l10n.t('Install PHP Language Server'),
         message: licenseNotice,
         iconName: 'cloud-download',
-        buttons: [installLabel, mscode.l10n.t('Cancel')],
+        buttons: [installLabel, l10n.t('Cancel')],
       });
       if (choice !== installLabel) return;
 
       const config = buildPhpLspServerConfig(snap);
       output.appendLine(`[PHP LSP] Installing prerequisites for ${snap.server}…`);
-      const backend = mscode.terminalSwitch.getDefaultBackend?.() ?? 'proot';
+      const backend = (await import('@mscode/api')).terminalSwitch?.getDefaultBackend?.() ?? 'proot';
 
       let logTail = `[PHP LSP] Preparing ${snap.server} installation (${backend})…\n`;
       let currentProgress = 6;
-      const prog = mscode.window.notification.withProgress(
-        mscode.l10n.t('Installing PHP Server ({0})', snap.server),
-        mscode.l10n.t('Installing runtime prerequisites…'),
+      const prog = window.notification.withProgress(
+        l10n.t('Installing PHP Server ({0})', snap.server),
+        l10n.t('Installing runtime prerequisites…'),
         { progress: currentProgress, fullMessage: logTail },
       );
 
@@ -239,13 +530,14 @@ export async function activate(context: ExtensionContext): Promise<void> {
         const lastLine = (lines[lines.length - 1] || '').trim().slice(0, 72);
         prog.report({
           progress: currentProgress,
-          message: lastLine || mscode.l10n.t('Installing {0}…', snap.server),
+          message: lastLine || l10n.t('Installing {0}…', snap.server),
           fullMessage: logTail,
         });
       };
 
+      const { terminalSwitch } = await import('@mscode/api');
       if (backend === 'proot' && config.prootPackages?.length) {
-        const apkRes = await mscode.terminalSwitch.run(
+        const apkRes = await terminalSwitch.run(
           `apk update || true; apk add --no-cache ${config.prootPackages.join(' ')}`,
           {
             preferred: 'proot',
@@ -255,96 +547,98 @@ export async function activate(context: ExtensionContext): Promise<void> {
           },
         );
         if (apkRes.exitCode !== 0) {
-          prog.error(mscode.l10n.t('Failed installing PHP prerequisites. Check More.'), logTail);
+          prog.error(l10n.t('Failed installing PHP prerequisites. Check More.'), logTail);
           return;
         }
       }
       const installCmd =
         snap.server === 'intelephense'
-          ? 'npm install -g intelephense'
+          ? INTELEPHENSE_POST_INSTALL_CMD
           : (config.postInstall || []).join(' && ');
       if (installCmd) {
         prog.report({
           progress: Math.max(currentProgress, 62),
-          message: mscode.l10n.t('Installing {0}…', snap.server),
+          message: l10n.t('Installing {0}…', snap.server),
           fullMessage: logTail,
         });
-        const res = await mscode.terminalSwitch.run(installCmd, {
+        const res = await terminalSwitch.run(installCmd, {
           preferred: backend,
           fallbackOnError: false,
           confirm: false,
           onData: (chunk) => pushChunk(chunk, 75),
         });
         if (res.exitCode !== 0) {
-          prog.error(mscode.l10n.t('Failed to install {0}. Check More or PHP Language Server Output.', snap.server), logTail);
+          prog.error(l10n.t('Failed to install {0}. Check More or PHP Language Server Output.', snap.server), logTail);
           return;
         }
       }
-      prog.report({ progress: 95, message: mscode.l10n.t('Starting PHP Language Server…'), fullMessage: logTail });
-      await mscode.lsp.startServer('php');
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('ms-lsp-restart', { detail: { langs: ['php'] } }));
+
+      prog.report({ progress: 95, message: l10n.t('PHP LSP: Starting…'), fullMessage: logTail });
+      registerPhpLsp(true);
+      try {
+        await lsp.startServer?.('php');
+      } catch (err) {
+        output.appendLine(`[PHP LSP] startServer after install: ${String(err)}`);
       }
-      prog.done(mscode.l10n.t('PHP Language Server ({0}) installed & ready.', snap.server), { fullMessage: logTail });
-      updateStatus(mscode.l10n.t('Ready'));
+      try {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ms-lsp-restart', { detail: { langs: PHP_LANGS } }));
+      } catch { /* ignore */ }
+      prog.done(l10n.t('PHP Language Server ({0}) installed & ready.', snap.server), { fullMessage: logTail });
     }),
 
-    mscode.commands.registerCommand('php.switchServer', async () => {
-      const picked = await mscode.window.showQuickPick(
+    commands.registerCommand('php.switchServer', async () => {
+      const current = readPhpSettings().server;
+      const picked = await window.showQuickPick(
         [
-          { id: 'restart', label: 'Restart Server', leftIcon: 'refresh', description: 'Restart active PHP LSP session' },
-          { id: 'start', label: 'Start Server', leftIcon: 'play', description: 'Start or resume PHP language server' },
-          { id: 'stop', label: 'Stop Server', leftIcon: 'debug-stop', description: 'Stop active PHP language server' },
-          { id: 'install', label: 'Install Server', leftIcon: 'cloud-download', description: 'Install selected PHP language server' },
-          { id: 'output', label: 'Show Output', leftIcon: 'output', description: 'Open PHP Language Server logs' },
-          { id: 'intelephense', label: 'Use intelephense', description: 'Recommended · installed on demand from npm' },
-          { id: 'phpactor', label: 'Use phpactor', description: 'MIT open source · pure PHP language server' },
-          { id: 'custom', label: 'Use custom', description: 'Use php.customServer.command' },
+          {
+            id: 'intelephense',
+            label: `Use intelephense${current === 'intelephense' ? ' (active)' : ''}`,
+            leftIcon: 'server',
+            description: 'Recommended · installed on demand from npm',
+          },
+          {
+            id: 'phpactor',
+            label: `Use phpactor${current === 'phpactor' ? ' (active)' : ''}`,
+            leftIcon: 'server',
+            description: 'MIT open source · pure PHP language server',
+          },
+          {
+            id: 'custom',
+            label: `Use custom${current === 'custom' ? ' (active)' : ''}`,
+            leftIcon: 'tools',
+            description: 'Use php.customServer.command',
+          },
         ],
-        { placeHolder: mscode.l10n.t('PHP Language Server') },
+        { placeHolder: l10n.t('Select PHP Language Server') },
       );
       if (!picked) return;
-      if (picked.id === 'restart') {
-        await mscode.commands.executeCommand('php.restartServer');
-        return;
-      }
-      if (picked.id === 'start') {
-        await mscode.commands.executeCommand('php.startServer');
-        return;
-      }
-      if (picked.id === 'stop') {
-        await mscode.commands.executeCommand('php.stopServer');
-        return;
-      }
-      if (picked.id === 'install') {
-        await mscode.commands.executeCommand('php.installServer');
-        return;
-      }
-      if (picked.id === 'output') {
-        output.show();
-        return;
-      }
       const nextProvider = picked.id as PhpServerProvider;
-      await mscode.workspace.getConfiguration('php').update('server', nextProvider);
-      await mscode.commands.executeCommand('php.restartServer');
+      suppressConfigRestart = true;
+      try {
+        await workspace.getConfiguration('php').update('server', nextProvider);
+      } finally {
+        suppressConfigRestart = false;
+      }
+      lastEngineSig = getPhpEngineSettingsSig(readPhpSettings());
+      await commands.executeCommand('php.restartServer');
     }),
 
-    mscode.commands.registerCommand('php.runFile', () => {
-      const activeFile = mscode.window.activeTab?.filePath;
+    commands.registerCommand('php.runFile', () => {
+      const activeFile = window.activeTab?.filePath;
       if (!activeFile) {
-        mscode.window.toast.warning(mscode.l10n.t('No active PHP file to run.'));
+        window.toast.warning(l10n.t('No active PHP file to run.'));
         return;
       }
       const snap = readPhpSettings();
-      const term = mscode.window.createTerminal({ name: 'PHP Run' });
+      const term = window.createTerminal({ name: 'PHP Run' });
       term.show();
       term.sendText(buildPhpRunCommand(snap.executablePath, activeFile));
     }),
 
-    mscode.commands.registerCommand('php.startBuiltInServer', async () => {
+    commands.registerCommand('php.startBuiltInServer', async () => {
       const snap = readPhpSettings();
-      const ws = mscode.workspace.workspacePath || '.';
-      const activeFile = mscode.window.activeTab?.filePath;
+      const ws = workspace.workspacePath || '.';
+      const activeFile = window.activeTab?.filePath;
       const port = snap.builtInServerPort;
 
       if (builtInServerTask) {
@@ -352,11 +646,12 @@ export async function activate(context: ExtensionContext): Promise<void> {
         builtInServerTask = null;
       }
 
-      const backend = mscode.terminalSwitch.getDefaultBackend?.() ?? 'proot';
+      const { terminalSwitch } = await import('@mscode/api');
+      const backend = terminalSwitch?.getDefaultBackend?.() ?? 'proot';
       const cmd = buildPhpBuiltInServerCommand(snap.executablePath, ws, port);
       output.appendLine(`[PHP Server] Starting on http://127.0.0.1:${port} (${ws})`);
 
-      const task = mscode.tasks.execute(
+      const task = tasks.execute(
         cmd,
         (chunk) => output.append(chunk),
         {
@@ -374,8 +669,8 @@ export async function activate(context: ExtensionContext): Promise<void> {
           builtInServerPort = null;
           output.appendLine(`[PHP Server] Exited (code ${exitCode}).`);
           if (exitCode !== 0 && exitCode !== 130 && exitCode !== 137 && exitCode !== 143) {
-            mscode.window.toast.error(
-              mscode.l10n.t('PHP server failed (exit {0}). Check PHP is installed in terminal.', exitCode),
+            window.toast.error(
+              l10n.t('PHP server failed (exit {0}). Check PHP is installed in terminal.', exitCode),
             );
           }
         }
@@ -386,9 +681,9 @@ export async function activate(context: ExtensionContext): Promise<void> {
         const rel = activeFile.slice(ws.length).replace(/^\/+/, '');
         targetUrl = `http://127.0.0.1:${port}/${rel}`;
       }
-      mscode.window.toast.success(mscode.l10n.t('Started PHP built-in server at {0}', targetUrl));
-      if (mscode.window.browser) {
-        await mscode.window.browser.open({
+      window.toast.success(l10n.t('Started PHP built-in server at {0}', targetUrl));
+      if (window.browser) {
+        await window.browser.open({
           url: targetUrl,
           title: `PHP :${port}`,
           id: 'php-builtin-preview',
@@ -397,7 +692,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
       }
     }),
 
-    mscode.commands.registerCommand('php.stopBuiltInServer', () => {
+    commands.registerCommand('php.stopBuiltInServer', () => {
       const task = builtInServerTask;
       builtInServerTask = null;
       builtInServerPort = null;
@@ -408,34 +703,50 @@ export async function activate(context: ExtensionContext): Promise<void> {
           output.appendLine(`[PHP Server] Stop warning: ${String(err)}`);
         }
       }
-      mscode.window.toast.info(mscode.l10n.t('Stopped PHP built-in server.'));
+      window.toast.info(l10n.t('Stopped PHP built-in server.'));
     }),
 
-    mscode.commands.registerCommand('php.composerInstall', () => {
+    commands.registerCommand('php.composerInstall', () => {
       const snap = readPhpSettings();
-      const ws = mscode.workspace.workspacePath;
-      const term = mscode.window.createTerminal({ name: 'Composer' });
+      const ws = workspace.workspacePath;
+      const term = window.createTerminal({ name: 'Composer' });
       term.show();
       const cdPrefix = ws ? `cd ${shellQuote(ws)} && ` : '';
       term.sendText(`${cdPrefix}${shellQuote(snap.composerPath)} install`);
     }),
 
-    mscode.commands.registerCommand('php.composerDumpAutoload', () => {
+    commands.registerCommand('php.composerDumpAutoload', () => {
       const snap = readPhpSettings();
-      const ws = mscode.workspace.workspacePath;
-      const term = mscode.window.createTerminal({ name: 'Composer' });
+      const ws = workspace.workspacePath;
+      const term = window.createTerminal({ name: 'Composer' });
       term.show();
       const cdPrefix = ws ? `cd ${shellQuote(ws)} && ` : '';
       term.sendText(`${cdPrefix}${shellQuote(snap.composerPath)} dump-autoload -o`);
     }),
 
-    mscode.workspace.onDidChangeConfiguration((ev) => {
-      if (ev.affectsConfiguration('php')) {
-        registerPhpLsp();
+    workspace.onDidChangeConfiguration(() => {
+      renderStatus(lastState);
+      const snap = readPhpSettings();
+      const nextSig = getPhpEngineSettingsSig(snap);
+      if (nextSig === lastEngineSig) return;
+      lastEngineSig = nextSig;
+      if (suppressConfigRestart) return;
+
+      if (!snap.lspEnabled) {
+        pendingConfigRefresh = false;
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
+        registerPhpLsp(true);
+        return;
+      }
+
+      if (!manuallyStopped) {
+        triggerPhpServerRefresh();
       }
     }),
 
-    statusBar,
     output,
   );
 }
@@ -445,7 +756,6 @@ export function deactivate(): void {
     try { lspDisposable.dispose(); } catch { /* ignore */ }
     lspDisposable = null;
   }
-  lastRegisteredSignature = '';
   const task = builtInServerTask;
   builtInServerTask = null;
   builtInServerPort = null;

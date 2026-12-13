@@ -1,7 +1,7 @@
 {
   "id": "language-support.php",
   "name": "%displayName%",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "%description%",
   "category": "Language Support",
   "tags": ["php", "lsp", "intelephense", "phpactor", "laravel", "composer", "language-server"],
@@ -12,8 +12,15 @@
   "main": "dist/main.js",
   "l10n": "l10n",
   "readme": "README.md",
-  "activates": ["onLanguage:php", "onCommand:php.*"],
+  "activates": ["php", "onLanguage:php", "onCommand:php.*"],
   "contributes": {
+    "languages": [
+      {
+        "id": "php",
+        "extensions": [".php", ".phtml", ".php3", ".php4", ".php5", ".phps"],
+        "aliases": ["PHP", "php"]
+      }
+    ],
     "snippets": [
       {
         "language": "php",
@@ -21,6 +28,18 @@
       }
     ],
     "commands": [
+      {
+        "id": "php.lspActions",
+        "title": "PHP: Language Server Controls",
+        "category": "PHP",
+        "icon": "code"
+      },
+      {
+        "id": "php.selectServerMode",
+        "title": "PHP: Switch Server Mode (Terminal / Web Worker)",
+        "category": "PHP",
+        "icon": "settings"
+      },
       {
         "id": "php.installServer",
         "title": "%command.installServer%",
@@ -117,6 +136,29 @@
       ]
     },
     "configuration": {
+      "lsp.php.enabled": {
+        "title": "Enable PHP Language Server",
+        "type": "boolean",
+        "default": true,
+        "description": "Enable PHP language server diagnostics, completions, hover documentation, and navigation."
+      },
+      "php.statusBar.enabled": {
+        "title": "Show PHP LSP Status Bar Item",
+        "type": "boolean",
+        "default": true,
+        "description": "Show the PHP language server status button in the status bar."
+      },
+      "php.server.mode": {
+        "title": "PHP LSP Server Mode",
+        "type": "select",
+        "default": "terminal",
+        "enum": ["terminal", "web-worker"],
+        "enumDescriptions": [
+          "Run Intelephense, Phpactor, or Custom LSP server in Terminal (Android/Alpine).",
+          "Run built-in PHP language server inside a browser Web Worker (no terminal setup required)."
+        ],
+        "description": "Select whether PHP LSP runs in Terminal or built-in Web Worker mode."
+      },
       "php.server": {
         "title": "PHP Language Server",
         "type": "select",
